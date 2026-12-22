@@ -1,0 +1,14 @@
+{
+  "$schema": "https://dl.viam.dev/module.schema.json",
+  "module_id": "david:usb-tone-speaker",
+  "visibility": "public",
+  "url": "https://github.com/davidlevine-bit/usb-tone-speaker",
+  "description": "Plain USB Audio Class speaker, exposed as a Viam generic component that plays a sustained alert tone on do_command",
+  "models": [
+    {
+      "api": "rdk:component:generic",
+      "model": "david:audio:tone-speaker"
+    }
+  ],
+  "entrypoint": "run.sh"
+}
