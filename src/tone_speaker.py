@@ -32,6 +32,28 @@ DEFAULT_DURATION_S = 7.0
 DEFAULT_VOLUME = 0.5
 DEFAULT_ALSA_DEVICE = "default"
 
+DEFAULT_SIREN_LOW_HZ = 600.0
+DEFAULT_SIREN_HIGH_HZ = 1200.0
+DEFAULT_SIREN_PERIOD_S = 1.2
+
+
+def _samples_to_wav(samples: bytearray) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)  # 16-bit
+        wav.setframerate(SAMPLE_RATE_HZ)
+        wav.writeframes(bytes(samples))
+    return buf.getvalue()
+
+
+def _fade_multiplier(i: int, num_samples: int, fade_samples: int) -> float:
+    if i < fade_samples:
+        return i / fade_samples
+    if i > num_samples - fade_samples:
+        return (num_samples - i) / fade_samples
+    return 1.0
+
 
 def _generate_tone_wav(frequency_hz: float, duration_s: float, volume: float) -> bytes:
     """A single sustained sine tone, mono 16-bit PCM, as an in-memory WAV
@@ -45,19 +67,39 @@ def _generate_tone_wav(frequency_hz: float, duration_s: float, volume: float) ->
     for i in range(num_samples):
         t = i / SAMPLE_RATE_HZ
         value = math.sin(2 * math.pi * frequency_hz * t)
-        if i < fade_samples:
-            value *= i / fade_samples
-        elif i > num_samples - fade_samples:
-            value *= (num_samples - i) / fade_samples
+        value *= _fade_multiplier(i, num_samples, fade_samples)
         samples += struct.pack("<h", int(value * amplitude))
 
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)  # 16-bit
-        wav.setframerate(SAMPLE_RATE_HZ)
-        wav.writeframes(bytes(samples))
-    return buf.getvalue()
+    return _samples_to_wav(samples)
+
+
+def _generate_siren_wav(low_hz: float, high_hz: float, period_s: float, duration_s: float, volume: float) -> bytes:
+    """A classic two-tone sweeping siren (like an ambulance "hi-lo"),
+    sweeping smoothly between low_hz and high_hz once every period_s,
+    repeating for duration_s -- clearly distinct from a flat sustained
+    tone. Phase is accumulated sample-by-sample from the instantaneous
+    frequency (the standard way to do a frequency sweep/chirp digitally)
+    rather than plugging a time-varying frequency directly into
+    sin(2*pi*f*t), which would produce audible phase discontinuities."""
+    num_samples = int(SAMPLE_RATE_HZ * duration_s)
+    fade_samples = max(1, int(SAMPLE_RATE_HZ * FADE_S))
+    amplitude = max(0.0, min(1.0, volume)) * 32767
+    center = (low_hz + high_hz) / 2
+    depth = (high_hz - low_hz) / 2
+
+    samples = bytearray()
+    phase = 0.0
+    for i in range(num_samples):
+        t = i / SAMPLE_RATE_HZ
+        # smooth 0 -> 1 -> 0 ramp (raised cosine) between low_hz and high_hz,
+        # not a sawtooth jump, so the sweep itself sounds smooth
+        instantaneous_hz = center - depth * math.cos(2 * math.pi * t / period_s)
+        phase += 2 * math.pi * instantaneous_hz / SAMPLE_RATE_HZ
+        value = math.sin(phase)
+        value *= _fade_multiplier(i, num_samples, fade_samples)
+        samples += struct.pack("<h", int(value * amplitude))
+
+    return _samples_to_wav(samples)
 
 
 class ToneSpeaker(Generic):
@@ -73,7 +115,10 @@ class ToneSpeaker(Generic):
     @classmethod
     def validate_config(cls, config: ComponentConfig) -> Sequence[str]:
         attrs = struct_to_dict(config.attributes)
-        for key in ("default_frequency_hz", "default_duration_s", "volume"):
+        for key in (
+            "default_frequency_hz", "default_duration_s", "volume",
+            "default_siren_low_hz", "default_siren_high_hz", "default_siren_period_s",
+        ):
             if key in attrs and not isinstance(attrs[key], (int, float)):
                 raise Exception(f"{key} must be a number")
         return []
@@ -84,14 +129,16 @@ class ToneSpeaker(Generic):
         self._default_frequency_hz = float(attrs.get("default_frequency_hz", DEFAULT_FREQUENCY_HZ))
         self._default_duration_s = float(attrs.get("default_duration_s", DEFAULT_DURATION_S))
         self._volume = float(attrs.get("volume", DEFAULT_VOLUME))
+        self._default_siren_low_hz = float(attrs.get("default_siren_low_hz", DEFAULT_SIREN_LOW_HZ))
+        self._default_siren_high_hz = float(attrs.get("default_siren_high_hz", DEFAULT_SIREN_HIGH_HZ))
+        self._default_siren_period_s = float(attrs.get("default_siren_period_s", DEFAULT_SIREN_PERIOD_S))
 
-    async def _play(self, frequency_hz: float, duration_s: float) -> None:
+    async def _play(self, wav_bytes: bytes) -> None:
         aplay = shutil.which("aplay")
         if aplay is None:
-            LOGGER.warning("aplay not found on PATH -- install alsa-utils to play tones")
+            LOGGER.warning("aplay not found on PATH -- install alsa-utils to play sound")
             return
 
-        wav_bytes = _generate_tone_wav(frequency_hz, duration_s, self._volume)
         fd, path = tempfile.mkstemp(suffix=".wav")
         try:
             with os.fdopen(fd, "wb") as f:
@@ -122,23 +169,36 @@ class ToneSpeaker(Generic):
         timeout: Optional[float] = None,
         **kwargs,
     ) -> Mapping[str, ValueTypes]:
-        if "play_tone" in command:
-            params = command["play_tone"] if isinstance(command["play_tone"], Mapping) else {}
-            frequency_hz = float(params.get("frequency_hz", self._default_frequency_hz))
-            duration_s = float(params.get("duration_s", self._default_duration_s))
-
+        if "play_tone" in command or "play_siren" in command:
             if shutil.which("aplay") is None:
                 return {"ok": False, "warning": "aplay not found -- install alsa-utils"}
 
-            # deliberately does not queue/stack a second tone on top of one
+            # deliberately does not queue/stack a second sound on top of one
             # already playing -- cheap USB audio chips often can't open the
             # device twice at once anyway, and two overlapping overflow
-            # alerts don't need two overlapping tones to both be heard.
+            # alerts don't need two overlapping sounds to both be heard.
             if self._play_task is not None and not self._play_task.done():
                 return {"ok": True, "started": False, "reason": "already playing"}
 
-            self._play_task = asyncio.create_task(self._play(frequency_hz, duration_s))
-            return {"ok": True, "started": True, "frequency_hz": frequency_hz, "duration_s": duration_s}
+            if "play_tone" in command:
+                params = command["play_tone"] if isinstance(command["play_tone"], Mapping) else {}
+                frequency_hz = float(params.get("frequency_hz", self._default_frequency_hz))
+                duration_s = float(params.get("duration_s", self._default_duration_s))
+                wav_bytes = _generate_tone_wav(frequency_hz, duration_s, self._volume)
+                self._play_task = asyncio.create_task(self._play(wav_bytes))
+                return {"ok": True, "started": True, "frequency_hz": frequency_hz, "duration_s": duration_s}
+
+            params = command["play_siren"] if isinstance(command["play_siren"], Mapping) else {}
+            low_hz = float(params.get("low_hz", self._default_siren_low_hz))
+            high_hz = float(params.get("high_hz", self._default_siren_high_hz))
+            period_s = float(params.get("period_s", self._default_siren_period_s))
+            duration_s = float(params.get("duration_s", self._default_duration_s))
+            wav_bytes = _generate_siren_wav(low_hz, high_hz, period_s, duration_s, self._volume)
+            self._play_task = asyncio.create_task(self._play(wav_bytes))
+            return {
+                "ok": True, "started": True,
+                "low_hz": low_hz, "high_hz": high_hz, "period_s": period_s, "duration_s": duration_s,
+            }
 
         if "stop" in command:
             if self._play_task is not None and not self._play_task.done():
@@ -160,7 +220,7 @@ class ToneSpeaker(Generic):
                 return {"ok": False, "warning": stderr.decode(errors="replace").strip()}
             return {"ok": True, "devices": stdout.decode(errors="replace")}
 
-        return {"error": "no recognized key; use play_tone / list_devices / stop"}
+        return {"error": "no recognized key; use play_tone / play_siren / list_devices / stop"}
 
     async def close(self):
         if self._play_task is not None:
